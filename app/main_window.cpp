@@ -1,221 +1,260 @@
 #include "main_window.h"
 #include "poll_worker.h"
-#include <QMetaObject>
 #include <QApplication>
+#include <QCloseEvent>
 #include <QDebug>
-#include <QThread>
-#include <QPlainTextEdit>
-#include <QFormLayout>
-#include <QHBoxLayout>
+#include <QGridLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QVBoxLayout>
-#include <QWidget>
+#include <arpa/inet.h>
 
-MainWindow::MainWindow(QWidget *parent)
-    : QMainWindow(parent)
+MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent)
 {
-    setWindowTitle(QStringLiteral("泵站监控"));
-    resize(480, 400);
+    buildUi();
+    clearValues();
+    setState(State::Idle);
 
-    // QMainWindow 通过中央控件承载页面布局。
-    auto *central = new QWidget(this);
-    setCentralWidget(central);
-    auto *page = new QVBoxLayout(central);
-
-    auto *connection = new QFormLayout;
-    page->addLayout(connection);
-
-    auto *hostEdit = new QLineEdit(QStringLiteral("127.0.0.1"), central);
-    auto *portEdit = new QSpinBox(central);
-    portEdit->setRange(1, 65535);
-    portEdit->setValue(1502);
-
-    connection->addRow(QStringLiteral("地址"), hostEdit);
-    connection->addRow(QStringLiteral("端口"), portEdit);
-
-    auto *buttons = new QHBoxLayout;
-
-    // 创建连接按钮并保存对象指针
-    auto *connectButton = new QPushButton(QStringLiteral("连接"), central);
-
-    // 将连接按钮添加到水平布局
-    buttons->addWidget(connectButton);
-
-    auto *disconnectButton = new QPushButton(QStringLiteral("断开"), central);
-    disconnectButton->setEnabled(false);
-    buttons->addWidget(disconnectButton);
-    // 创建清空地址按钮，父控件为 central
-    auto *clearHostButton = new QPushButton(QStringLiteral("清空地址"), central);
-
-    // 将按钮添加到水平布局中
-    buttons->addWidget(clearHostButton);
-
-    // 点击按钮时，清空服务器地址输入框
-    QObject::connect(clearHostButton, &QPushButton::clicked,
-                     hostEdit, &QLineEdit::clear);
-    connection->addRow(buttons);
-
-    auto *status = new QLabel(QStringLiteral("未连接"), central);
-    connection->addRow(QStringLiteral("连接状态"), status);
-    // 采集接入之前，读数用占位符表示。
-    auto *readings = new QFormLayout;
-    readings->addRow(QStringLiteral("温度"), new QLabel(QStringLiteral("— °C"), central));
-    readings->addRow(QStringLiteral("压力"), new QLabel(QStringLiteral("— bar"), central));
-    readings->addRow(QStringLiteral("转速"), new QLabel(QStringLiteral("— rpm"), central));
-    readings->addRow(QStringLiteral("状态字"), new QLabel(QStringLiteral("—"), central));
-    page->addLayout(readings);
-
-    // 事件区只用于显示程序生成的事件。
-    page->addWidget(new QLabel(QStringLiteral("事件"), central));
-    auto *events = new QPlainTextEdit(central);
-    events->setReadOnly(true);
-    events->setPlaceholderText(QStringLiteral("暂无事件"));
-    page->addWidget(events, 1);
-
-    // ================= 后台工作线程 =================
-
-    // 1. 打印当前主线程的 ID
+    worker_ = new PollWorker;
+    worker_->moveToThread(&workerThread_);
+    connect(&workerThread_, &QThread::finished, worker_, &QObject::deleteLater);
+    connect(&workerThread_, &QThread::started, worker_, [] {
+        qInfo() << "Worker thread ID:" << QThread::currentThreadId();
+    });
+    connect(this, &MainWindow::startRequested, worker_, &PollWorker::start, Qt::QueuedConnection);
+    connect(this, &MainWindow::stopRequested, worker_, &PollWorker::stop, Qt::QueuedConnection);
+    connect(worker_, &PollWorker::sampleReady, this, &MainWindow::showSample, Qt::QueuedConnection);
+    connect(worker_, &PollWorker::retrying, this, &MainWindow::showRetry, Qt::QueuedConnection);
+    connect(worker_, &PollWorker::stopped, this, [this](quint64 id) {
+        if (id == currentSessionId_ && state_ == State::Stopping) {
+            setState(State::Idle);
+            logEvent("已断开，自动重连已停止");
+        }
+    }, Qt::QueuedConnection);
+    connect(qApp, &QCoreApplication::aboutToQuit, this, &MainWindow::shutdown);
     qInfo() << "GUI thread ID:" << QThread::currentThreadId();
-
-    // 2. 创建后台轮询工作对象，不设置父对象
-    auto *worker = new PollWorker;
-
-    // 3. 将工作对象移动到工作线程
-    worker->moveToThread(&workerThread_);
-
-    // 4. 检查工作对象的线程归属是否正确
-    qInfo() << "Worker affinity OK:"
-            << (worker->thread() == &workerThread_);
-
-    // 5. 工作线程结束时，自动安排销毁工作对象
-    QObject::connect(&workerThread_, &QThread::finished,
-                     worker, &QObject::deleteLater);
-
-    // 6. 工作线程启动后，打印工作线程 ID
-    QObject::connect(&workerThread_, &QThread::started,
-                     worker, []()
-                     { qInfo() << "Worker thread ID:"
-                               << QThread::currentThreadId(); });
-
-    // 7. 当前阶段的基本退出保护
-    // 应用程序退出时，先停止后台采集，再结束工作线程
-    QObject::connect(qApp, &QCoreApplication::aboutToQuit,
-                     this, [this, worker]()
-                     {
-
-        if (workerThread_.isRunning()) {
-
-            // 请求工作线程执行 stop()
-            // 等待 stop() 执行完毕后再继续
-            QMetaObject::invokeMethod(
-                worker,
-                &PollWorker::stop,
-                Qt::BlockingQueuedConnection
-            );
-
-            // 请求工作线程退出事件循环
-            workerThread_.quit();
-
-            // 等待工作线程完全结束
-            workerThread_.wait();
-        }
-
-        qInfo() << "Worker thread stopped."; });
-
-    // ================= 跨线程信号槽连接 =================
-
-    // 1. 主线程请求启动采集
-    const auto startConnection =
-        QObject::connect(this, &MainWindow::startRequested,
-                         worker, &PollWorker::start,
-                         Qt::QueuedConnection);
-
-    // 2. 主线程请求停止采集
-    const auto stopConnection =
-        QObject::connect(this, &MainWindow::stopRequested,
-                         worker, &PollWorker::stop,
-                         Qt::QueuedConnection);
-
-    // 3. 主线程接收工作线程发送的采集样本
-    const auto sampleConnection =
-        QObject::connect(worker, &PollWorker::sampleReady, this, [](const PumpSample &sample)
-                         {
-                             // 打印当前接收数据的线程 ID
-                             qInfo() << "Sample received in thread:"
-                                     << QThread::currentThreadId();
-
-                             // 打印本次采集的完整数据
-                             qInfo() << "Session ID:" << sample.sessionId
-                                     << "Temperature:" << sample.temperatureC
-                                     << "Pressure:" << sample.pressureBar
-                                     << "RPM:" << sample.rpm
-                                     << "Status:" << sample.statusWord
-                                     << "Running:" << sample.running
-                                     << "Fault:" << sample.fault
-                                     << "Time:" << sample.timestamp.toString("HH:mm:ss"); }, Qt::QueuedConnection);
-
-    // 4. 主线程接收工作线程发送的通信状态
-    const auto stateConnection =
-        QObject::connect(worker, &PollWorker::stateChanged, this, [this, connectButton](quint64 sessionId, const QString &message)
-                         {
-                             // 忽略旧会话的状态信息
-                             if (sessionId != currentSessionId_)
-                             {
-                                 return;
-                             }
-
-                             // 打印当前通信状态
-                             qInfo() << "Session ID:" << sessionId
-                                     << "State:" << message;
-
-                             // 连接失败、读取失败或断开后，允许重新连接
-                             if (message != QStringLiteral("连接成功"))
-                             {
-                                 connectButton->setEnabled(true);
-                             }
-                         },
-                         Qt::QueuedConnection);
-
-    // 检查四条信号槽连接是否全部建立成功
-    qInfo() << "Worker connections OK:"
-            << (startConnection && stopConnection && sampleConnection && stateConnection);
-
-    // ================= 连接按钮 =================
-
-    // 用户点击连接按钮时，向工作线程发送启动采集请求
-    QObject::connect(connectButton, &QPushButton::clicked,
-                     this, [this, hostEdit, portEdit, connectButton]()
-                     {
-
-        // 1. 获取地址输入框中的文本，并去掉首尾空白字符
-        const QString host = hostEdit->text().trimmed();
-
-        // 2. 获取端口号
-        const int port = portEdit->value();
-
-        // 3. 检查地址是否为空
-        if (host.isEmpty()) {
-            qInfo() << "设备地址不能为空";
-            return;
-        }
-
-        // 4. 为本次连接分配新的会话编号
-        ++currentSessionId_;
-
-        // 5. 暂时禁用连接按钮，避免重复点击
-        connectButton->setEnabled(false);
-
-        // 6. 打印本次连接参数
-        qInfo() << "Start requested:"
-                << "Host:" << host
-                << "Port:" << port
-                << "Session ID:" << currentSessionId_;
-
-        // 7. 发送信号，请求工作线程启动采集
-        emit startRequested(host, port, currentSessionId_); });
-    // 8. 启动工作线程
     workerThread_.start();
+}
+
+void MainWindow::buildUi()
+{
+    setWindowTitle("泵站监控终端");
+    resize(760, 510);
+    auto* panel = new QWidget(this);
+    setCentralWidget(panel);
+    panel->setObjectName("panel");
+    setStyleSheet(R"(
+        QWidget { color: #17344a; font-size: 15px; }
+        #panel { background: #f2f6f8; }
+        #title { font-size: 22px; font-weight: bold; }
+        #status { padding: 5px 16px; border-radius: 10px; font-weight: bold; }
+        QLineEdit, QSpinBox, QPlainTextEdit, QPushButton, QFrame[card="true"] {
+            border: 1px solid #d2dfe5; border-radius: 7px; background: white;
+        }
+        QLineEdit, QSpinBox, QPushButton { padding: 7px 12px; }
+        QPushButton:enabled:hover { border-color: #008575; }
+        QPushButton#connect:enabled { color: white; background: #007c70; }
+        QPushButton:disabled { color: #889aaa; background: #e7edf1; }
+        QLabel[metric="true"] { font-size: 23px; font-weight: bold; }
+        QPlainTextEdit { padding: 8px; font-size: 14px; }
+    )");
+    auto* page = new QVBoxLayout(panel);
+    page->setContentsMargins(22, 18, 22, 20);
+    page->setSpacing(14);
+    auto* heading = new QHBoxLayout;
+    auto* title = new QLabel("循环水泵监控   /   P-01");
+    title->setObjectName("title");
+    heading->addWidget(title);
+    heading->addStretch();
+    status_ = new QLabel;
+    status_->setObjectName("status");
+    heading->addWidget(status_);
+    page->addLayout(heading);
+
+    auto* row = new QHBoxLayout;
+    host_ = new QLineEdit("127.0.0.1");
+    host_->setObjectName("host");
+    host_->setPlaceholderText("IPv4 地址");
+    port_ = new QSpinBox;
+    port_->setObjectName("port");
+    port_->setRange(1, 65535);
+    port_->setValue(1502);
+    start_ = new QPushButton("连接");
+    start_->setObjectName("connect");
+    stop_ = new QPushButton("断开");
+    stop_->setObjectName("disconnect");
+    clear_ = new QPushButton("清空地址");
+    row->addWidget(new QLabel("地址"));
+    row->addWidget(host_, 1);
+    row->addWidget(new QLabel("端口"));
+    row->addWidget(port_);
+    row->addWidget(start_);
+    row->addWidget(stop_);
+    row->addWidget(clear_);
+    page->addLayout(row);
+    connect(clear_, &QPushButton::clicked, host_, &QLineEdit::clear);
+    connect(start_, &QPushButton::clicked, this, &MainWindow::startSession);
+    connect(stop_, &QPushButton::clicked, this, &MainWindow::stopSession);
+
+    auto* cards = new QHBoxLayout;
+    auto metric = [cards](const QString& caption, const QString& name) {
+        auto* frame = new QFrame;
+        frame->setProperty("card", true);
+        auto* column = new QVBoxLayout(frame);
+        column->setContentsMargins(14, 12, 14, 14);
+        column->addWidget(new QLabel(caption));
+        auto* value = new QLabel;
+        value->setObjectName(name);
+        value->setProperty("metric", true);
+        column->addWidget(value);
+        cards->addWidget(frame, 1);
+        return value;
+    };
+    temperature_ = metric("温度", "temperature");
+    pressure_ = metric("压力", "pressure");
+    speed_ = metric("转速", "speed");
+    word_ = metric("状态字", "word");
+    page->addLayout(cards);
+
+    auto* info = new QHBoxLayout;
+    alarm_ = new QLabel;
+    alarm_->setObjectName("alarm");
+    last_ = new QLabel("--");
+    last_->setObjectName("last");
+    info->addWidget(alarm_);
+    info->addStretch();
+    info->addWidget(new QLabel("最近成功采集"));
+    info->addWidget(last_);
+    page->addLayout(info);
+    page->addWidget(new QLabel("事件记录"));
+    events_ = new QPlainTextEdit;
+    events_->setReadOnly(true);
+    events_->setMaximumBlockCount(300);
+    events_->setPlaceholderText("连接设备后显示通信和告警事件");
+    page->addWidget(events_, 1);
+}
+
+void MainWindow::setState(State state)
+{
+    state_ = state;
+    const bool idle = state == State::Idle;
+    for (QWidget* control : QList<QWidget*>{host_, port_, start_, clear_})
+        control->setEnabled(idle);
+    stop_->setEnabled(state == State::Connecting || state == State::Online);
+    switch (state) {
+    case State::Idle:       status_->setText("未连接"); break;
+    case State::Connecting: status_->setText("连接中"); break;
+    case State::Online:     status_->setText("在线"); break;
+    case State::Stopping:   status_->setText("停止中"); break;
+    }
+    status_->setStyleSheet(state == State::Online ? "background:#d4f3ea;color:#006853;"
+        : idle ? "background:#dfe8ee;" : "background:#fff0ce;color:#875100;");
+}
+
+void MainWindow::logEvent(const QString& message)
+{
+    events_->appendPlainText(QTime::currentTime().toString("HH:mm:ss  ") + message);
+}
+
+void MainWindow::clearValues()
+{
+    for (auto* label : {temperature_, pressure_, speed_, word_})
+        label->setText("--");
+    alarm_->setStyleSheet("color:#577186;");
+    alarm_->setText("暂无有效数据");
+}
+
+void MainWindow::startSession()
+{
+    if (state_ != State::Idle)
+        return;
+    const QString address = host_->text().trimmed();
+    in_addr ip{};
+    if (inet_pton(AF_INET, address.toUtf8().constData(), &ip) != 1) {
+        logEvent("请输入有效的 IPv4 地址");
+        return;
+    }
+    ++currentSessionId_;
+    alarms_ = AlarmRules{};
+    last_->setText("--");
+    setState(State::Connecting);
+    logEvent(QString("正在连接 %1:%2").arg(address).arg(port_->value()));
+    emit startRequested(address, port_->value(), currentSessionId_);
+}
+
+bool MainWindow::accepts(quint64 session) const
+{
+    // 停止请求发出到收到确认之间，队列里还可能有最后一帧。
+    return session == currentSessionId_ &&
+           (state_ == State::Connecting || state_ == State::Online);
+}
+
+void MainWindow::stopSession()
+{
+    if (!accepts(currentSessionId_))
+        return;
+    setState(State::Stopping);
+    clearValues();
+    emit stopRequested();
+}
+
+void MainWindow::showRetry(quint64 session, const QString& reason)
+{
+    if (!accepts(session))
+        return;
+    setState(State::Connecting);
+    clearValues();
+    logEvent(reason + "，2 秒后重试");
+}
+
+void MainWindow::showSample(const PumpSample& sample)
+{
+    if (!accepts(sample.sessionId))
+        return;
+    if (state_ != State::Online) {
+        setState(State::Online);
+        logEvent("采集在线");
+    }
+    temperature_->setText(QString::number(sample.temperatureC, 'f', 1) + " °C");
+    pressure_->setText(QString::number(sample.pressureBar, 'f', 2) + " bar");
+    speed_->setText(QString::number(sample.rpm) + " rpm");
+    word_->setText(QString("0x%1").arg(sample.statusWord, 4, 16, QChar('0')));
+    last_->setText(sample.timestamp.toString("yyyy-MM-dd HH:mm:ss"));
+
+    for (const auto& event : alarms_.update(sample))
+        logEvent(event);
+    QStringList flags;
+    flags << (sample.running ? "运行" : "停机");
+    if (alarms_.hot()) flags << "高温";
+    if (alarms_.fault()) flags << "设备故障";
+    const bool alert = alarms_.hot() || alarms_.fault();
+    if (!alert) flags << "无告警";
+    alarm_->setStyleSheet(alert ? "color:#ae3518;font-weight:bold;" : "color:#007062;");
+    alarm_->setText(flags.join("  /  "));
+}
+
+void MainWindow::shutdown()
+{
+    if (!workerThread_.isRunning())
+        return;
+    state_ = State::Stopping;
+    // 仅在退出时同步等待。stop 不回调 GUI，普通断开仍是异步的。
+    QMetaObject::invokeMethod(worker_, &PollWorker::stop, Qt::BlockingQueuedConnection);
+    workerThread_.quit();
+    workerThread_.wait();
+    qInfo() << "Worker thread stopped.";
+}
+
+void MainWindow::closeEvent(QCloseEvent* event)
+{
+    shutdown();
+    event->accept();
+}
+
+MainWindow::~MainWindow()
+{
+    shutdown();
 }

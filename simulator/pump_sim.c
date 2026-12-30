@@ -72,9 +72,11 @@ static int send_exception(int fd, const unsigned char header[7],
     return send_all(fd, response, sizeof response);
 }
 
+enum mode { NORMAL, ALARM, SILENT_ONCE };
+
 static int send_fc03_response(int fd, const unsigned char header[7],
                               unsigned int start_address,
-                              unsigned int quantity, int alarm_mode)
+                              unsigned int quantity, enum mode mode)
 {
     enum
     {
@@ -82,7 +84,6 @@ static int send_fc03_response(int fd, const unsigned char header[7],
         RESPONSE_PREFIX_SIZE = 9
     };
 
-    // 先检查起始地址，再检查从该地址起还剩多少寄存器。
     // 先检查寄存器数量，再检查地址范围。
     if (quantity == 0 || quantity > 125)
     {
@@ -100,6 +101,11 @@ static int send_fc03_response(int fd, const unsigned char header[7],
     const unsigned int phase = (unsigned int)(read_count % 20);
     const unsigned int offset = phase <= 10 ? phase : 20 - phase;
     ++read_count;
+    // 按进程累计有效读取次数。重连不会重复制造第 4 帧超时。
+    if (mode == SILENT_ONCE && read_count == 4) {
+        puts("silent-once: 第 4 次有效读取，保持连接但不回复");
+        return 0;
+    }
 
     unsigned int registers[REGISTER_COUNT] = {
         [PUMP_REG_TEMPERATURE] = 420 + offset,
@@ -108,7 +114,7 @@ static int send_fc03_response(int fd, const unsigned char header[7],
         [PUMP_REG_STATUS] = PUMP_STATUS_RUNNING_MASK};
 
     // read_count 已经加 1，所以第一次有效读取时它等于 1。
-    if (alarm_mode && read_count >= 4 && read_count <= 8) {
+    if (mode == ALARM && read_count >= 4 && read_count <= 8) {
         registers[PUMP_REG_TEMPERATURE] = 750;  // 原始值 750 对应 75.0 °C。
 
         if (read_count >= 6) {
@@ -136,7 +142,7 @@ static int send_fc03_response(int fd, const unsigned char header[7],
     return send_all(fd, response, RESPONSE_PREFIX_SIZE + byte_count);
 }
 
-	static int handle_request(int client_fd, int alarm_mode)
+static int handle_request(int client_fd, enum mode mode)
 {
     unsigned char header[7];
     ssize_t received = recv_all(client_fd, header, sizeof header);
@@ -170,7 +176,11 @@ static int send_fc03_response(int fd, const unsigned char header[7],
         unsigned char pdu[253];
 
         /* 至少要有 1 字节 Unit ID 和 1 字节功能码。 */
-        if (mbap_length < 2 || mbap_length > sizeof pdu + 1)
+        if (header[2] != 0 || header[3] != 0)
+        {
+            fputs("MBAP 协议标识无效\n", stderr);
+        }
+        else if (mbap_length < 2 || mbap_length > sizeof pdu + 1)
         {
             fprintf(stderr, "MBAP 长度无效：%zu\n", mbap_length);
         }
@@ -216,7 +226,7 @@ static int send_fc03_response(int fd, const unsigned char header[7],
 
                     printf("FC03 请求：起始地址=%u，寄存器数量=%u\n",
                            start_address, quantity);
-                    status = send_fc03_response(client_fd, header, start_address, quantity, alarm_mode);
+                    status = send_fc03_response(client_fd, header, start_address, quantity, mode);
                 }
             }
         }
@@ -226,13 +236,7 @@ static int send_fc03_response(int fd, const unsigned char header[7],
 
 int main(int argc, char *argv[])
 {
-    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (listen_fd == -1)
-    {
-        perror("socket");
-        return 1;
-    }
-
+    setvbuf(stdout, NULL, _IOLBF, 0);
     // 不传参数时，默认按 normal 模式启动。
     const char *mode = "normal";
 
@@ -240,18 +244,25 @@ int main(int argc, char *argv[])
     {
         if (argc != 3 || strcmp(argv[1], "--mode") != 0)
         {
-            fprintf(stderr, "用法：%s [--mode normal|alarm]\n", argv[0]);
+            fprintf(stderr, "用法：%s [--mode normal|alarm|silent-once]\n", argv[0]);
             return 2;
         }
 
         mode = argv[2];
-        if (strcmp(mode, "normal") != 0 && strcmp(mode, "alarm") != 0)
+        if (strcmp(mode, "normal") != 0 && strcmp(mode, "alarm") != 0 &&
+            strcmp(mode, "silent-once") != 0)
         {
-            fprintf(stderr, "未知工况：%s。可选 normal 或 alarm。\n", mode);
+            fprintf(stderr, "未知工况：%s。可选 normal、alarm 或 silent-once。\n", mode);
             return 2;
         }
     }
 
+    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd == -1)
+    {
+        perror("socket");
+        return 1;
+    }
     int reuse_addr = 1;
     if (setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR,
                    &reuse_addr, sizeof reuse_addr) == -1)
@@ -283,7 +294,8 @@ int main(int argc, char *argv[])
 
     printf("工况：%s，正在监听 127.0.0.1:1502，等待客户端连接\n", mode);
 
-    const int alarm_mode = strcmp(mode, "alarm") == 0;
+    const enum mode run_mode = strcmp(mode, "alarm") == 0 ? ALARM :
+                               strcmp(mode, "silent-once") == 0 ? SILENT_ONCE : NORMAL;
 
     for (;;)
     {
@@ -303,7 +315,7 @@ int main(int argc, char *argv[])
                listen_fd, client_fd);
 
         // 请求处理中的错误已有日志，结束本次连接后继续接客。
-        while (handle_request(client_fd, alarm_mode) == 0)
+        while (handle_request(client_fd, run_mode) == 0)
         {
             // 已应答一帧，继续读取同一连接的下一帧。
         }

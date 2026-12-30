@@ -2,32 +2,52 @@
 
 #include <QMainWindow>
 #include <QThread>
-#include <QString>
-#include <QtGlobal>
+#include "alarm_rules.h"
 
-class MainWindow : public QMainWindow
-{
+class QLabel;
+class QLineEdit;
+class QPlainTextEdit;
+class QPushButton;
+class QSpinBox;
+class PollWorker;
+
+class MainWindow : public QMainWindow {
     Q_OBJECT
-
 public:
-    // 主窗口构造函数
     explicit MainWindow(QWidget* parent = nullptr);
+    ~MainWindow() override;
 
 signals:
-
-    // 请求工作线程启动采集
-    void startRequested(const QString& host,
-                        int port,
-                        quint64 sessionId);
-
-    // 请求工作线程停止采集
+    void startRequested(QString host, int port, quint64 sessionId);
     void stopRequested();
 
+protected:
+    void closeEvent(QCloseEvent* event) override;
+
+private slots:
+    void showSample(const PumpSample& sample);
+    void showRetry(quint64 session, const QString& reason);
+
 private:
+    enum class State { Idle, Connecting, Online, Stopping };
+    void buildUi();
+    void setState(State state);
+    void clearValues();
+    void logEvent(const QString& message);
+    void startSession();
+    void stopSession();
+    void shutdown();
+    bool accepts(quint64 session) const;
 
-    // 工作线程管理对象
     QThread workerThread_;
-
-    // 当前连接的会话编号
+    PollWorker* worker_ = nullptr;
     quint64 currentSessionId_ = 0;
+    State state_ = State::Idle;
+    AlarmRules alarms_;
+
+    QLineEdit* host_;
+    QSpinBox* port_;
+    QPushButton *start_, *stop_, *clear_;
+    QLabel *status_, *temperature_, *pressure_, *speed_, *word_, *last_, *alarm_;
+    QPlainTextEdit* events_;
 };

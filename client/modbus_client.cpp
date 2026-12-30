@@ -19,7 +19,10 @@ bool ModbusClient::open(const char* host, int port)
         return false;
     }
 
-    if (modbus_connect(ctx) == -1) {
+    // 统一设置连接/响应等待时间。关闭逐字节续时，避免半帧拖长等待。
+    if (modbus_set_response_timeout(ctx, 0, 500000) == -1 ||
+        modbus_set_byte_timeout(ctx, 0, 0) == -1 ||
+        modbus_connect(ctx) == -1) {
         // 保留连接错误，供调用方显示。
         const int connectError = errno;
         modbus_free(ctx);
